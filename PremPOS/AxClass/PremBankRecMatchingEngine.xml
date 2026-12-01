@@ -2705,17 +2705,24 @@ public class PremBankRecMatchingEngine
     // the rows that way; MobiKwik rows carry their payout date). When those do not add up,
     // every unpaid row up to that date is tried, so days paid together still match.
     // These files carry no MSF, so the day's net is the gross.
+    //
+    // Bank wise: when any terminal of the acquirer has "Card settlement bank account" filled
+    // in POS terminal mapping, the acquirer pays into more than one HDFC account, so only the
+    // terminals mapped to THIS statement's bank account are taken. When none is filled the
+    // acquirer is matched across all its terminals, exactly as before.
     // </remarks>
     // <returns>false when the narration names no UPI acquirer; true when handled.</returns>
     private boolean matchAcquirerSettlement(PremBankStmtStaging _staging)
     {
         PremPOSSettlementStaging    pos, posUpdate;
+        PremPOSTerminalMap          terminalMap;
         PremBankRecParameters       params    = PremBankRecParameters::find();
         PremPOSProvider             acquirer  = PremBankRecHelper::upiAcquirerFromNarration(_staging.PremDescription);
         TransDate                   txnDate   = DateTimeUtil::date(_staging.TxnDateTime);
         AmountCur                   tolerance = params.AmountTolerance ? params.AmountTolerance : 1.00;
+        BankAccountID               stmtBank  = _staging.BankAccountId;
         AmountMST                   dayTotal, cumulativeTotal;
-        boolean                     cumulative;
+        boolean                     cumulative, bankWise;
         LedgerJournalId             journalNum;
 
         if (acquirer == PremPOSProvider::PineLabs || _staging.CreditDebitFlag != PremCDFlag::Credit)
@@ -2723,11 +2730,18 @@ public class PremBankRecMatchingEngine
             return false;
         }
 
+        bankWise = this.acquirerIsBankWise(acquirer);
+
+        // notexists join: with bankWise off its condition is never true, so no row is dropped.
         select sum(NetSettlement) from pos
             where pos.Provider       == acquirer
                && pos.SettlementDate == txnDate
                && pos.RecordType     == PremPOSRecordType::Sale
-               && pos.Reconciled     == NoYes::No;
+               && pos.Reconciled     == NoYes::No
+            notexists join terminalMap
+                where terminalMap.TerminalId                == pos.TerminalId
+                   && bankWise
+                   && terminalMap.CardSettlementBankAccount != stmtBank;
 
         dayTotal = pos.NetSettlement;
 
@@ -2737,16 +2751,21 @@ public class PremBankRecMatchingEngine
                 where pos.Provider       == acquirer
                    && pos.SettlementDate <= txnDate
                    && pos.RecordType     == PremPOSRecordType::Sale
-                   && pos.Reconciled     == NoYes::No;
+                   && pos.Reconciled     == NoYes::No
+                notexists join terminalMap
+                    where terminalMap.TerminalId                == pos.TerminalId
+                       && bankWise
+                       && terminalMap.CardSettlementBankAccount != stmtBank;
 
             cumulativeTotal = pos.NetSettlement;
 
             if (!cumulativeTotal || abs(cumulativeTotal - _staging.Amount) > tolerance)
             {
                 _staging.markManual(strFmt(
-                    "%1 settlement of %2: unpaid %1 rows for %3 total %4 (all unpaid up to that date %5). "
+                    "%1 settlement of %2: unpaid %1 rows for %3 total %4 (all unpaid up to that date %5)%6. "
                     + "Import the %1 statement for that day, or check for missing / extra rows.",
-                    acquirer, _staging.Amount, txnDate, dayTotal, cumulativeTotal));
+                    acquirer, _staging.Amount, txnDate, dayTotal, cumulativeTotal,
+                    bankWise ? strFmt(" for terminals with card settlement bank %1", stmtBank) : ''));
                 this.manualQueued++;
                 return true;
             }
@@ -2761,7 +2780,11 @@ public class PremBankRecMatchingEngine
                && pos.Reconciled    == NoYes::No
                && pos.BankAccountId == ''
                && ((!cumulative && pos.SettlementDate == txnDate)
-                || (cumulative  && pos.SettlementDate <= txnDate));
+                || (cumulative  && pos.SettlementDate <= txnDate))
+            notexists join terminalMap
+                where terminalMap.TerminalId                == pos.TerminalId
+                   && bankWise
+                   && terminalMap.CardSettlementBankAccount != stmtBank;
 
         if (pos.TerminalId)
         {
@@ -2773,7 +2796,7 @@ public class PremBankRecMatchingEngine
         }
 
         journalNum = this.createAcquirerSettlementJournal(_staging, acquirer, txnDate, cumulative,
-            strFmt("%1 settlement - %2", acquirer, txnDate));
+            strFmt("%1 settlement - %2", acquirer, txnDate), bankWise);
 
         if (!journalNum)
         {
@@ -2792,7 +2815,11 @@ public class PremBankRecMatchingEngine
                && posUpdate.RecordType == PremPOSRecordType::Sale
                && posUpdate.Reconciled == NoYes::No
                && ((!cumulative && posUpdate.SettlementDate == txnDate)
-                || (cumulative  && posUpdate.SettlementDate <= txnDate));
+                || (cumulative  && posUpdate.SettlementDate <= txnDate))
+            notexists join terminalMap
+                where terminalMap.TerminalId                == posUpdate.TerminalId
+                   && bankWise
+                   && terminalMap.CardSettlementBankAccount != stmtBank;
 
         _staging.MatchedRefId      = enum2Str(acquirer);
         _staging.MatchedJournalNum = journalNum;
@@ -2812,16 +2839,19 @@ public class PremBankRecMatchingEngine
     // <summary>
     // Bank Dr for the credit, and one Cr per settlement bank of the acquirer's terminals.
     // A paisa of rounding between the bank and the file goes to the last credit line, so
-    // the voucher always balances.
+    // the voucher always balances. Bank wise: only the terminals mapped to the statement's
+    // bank account (see matchAcquirerSettlement).
     // </summary>
     private LedgerJournalId createAcquirerSettlementJournal(
         PremBankStmtStaging _staging,
         PremPOSProvider     _acquirer,
         TransDate           _settlementDate,
         boolean             _cumulative,
-        str                 _narration)
+        str                 _narration,
+        boolean             _bankWise = false)
     {
         PremPOSSettlementStaging    pos;
+        PremPOSTerminalMap          terminalMap;
         PremBankRecParameters       params = PremBankRecParameters::find();
         LedgerJournalTable          journalTable;
         Voucher                     voucher;
@@ -2843,6 +2873,10 @@ public class PremBankRecMatchingEngine
                && pos.Reconciled == NoYes::No
                && ((!_cumulative && pos.SettlementDate == _settlementDate)
                 || (_cumulative  && pos.SettlementDate <= _settlementDate))
+            notexists join terminalMap
+                where terminalMap.TerminalId                == pos.TerminalId
+                   && _bankWise
+                   && terminalMap.CardSettlementBankAccount != _staging.BankAccountId
         {
             credits += [[pos.BankAccountId, pos.NetSettlement]];
         }
@@ -2883,6 +2917,30 @@ public class PremBankRecMatchingEngine
         LedgerJournalCheckPost::newLedgerJournalTable(journalTable, NoYes::Yes).run();
 
         return journalTable.JournalNum;
+    }
+
+]]></Source>
+			</Method>
+			<Method>
+				<Name>acquirerIsBankWise</Name>
+				<Source><![CDATA[
+    // <summary>
+    // True when any terminal of the acquirer has "Card settlement bank account" filled in POS
+    // terminal mapping: its credits then land in more than one HDFC account and the
+    // settlement is matched bank wise. False keeps the old all-terminals matching.
+    // </summary>
+    private boolean acquirerIsBankWise(PremPOSProvider _acquirer)
+    {
+        PremPOSTerminalMap       terminalMap;
+        PremPOSSettlementStaging pos;
+
+        select firstonly RecId from terminalMap
+            where terminalMap.CardSettlementBankAccount != ''
+            exists join pos
+                where pos.TerminalId == terminalMap.TerminalId
+                   && pos.Provider   == _acquirer;
+
+        return terminalMap.RecId != 0;
     }
 
 ]]></Source>
